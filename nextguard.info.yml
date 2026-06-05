@@ -1,0 +1,6 @@
+name: 'NextGuard Security Scanner'
+type: module
+description: 'Syncs installed Drupal modules and themes to NextGuard for continuous CVE monitoring.'
+package: Security
+core_version_requirement: ^11
+version: '1.0.0'

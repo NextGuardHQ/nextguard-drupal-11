@@ -1,0 +1,326 @@
+<?php
+
+/**
+ * @file
+ * NextGuard Security Scanner — syncs modules/themes to NextGuard CVE monitoring.
+ */
+
+use Drupal\Core\Routing\RouteMatchInterface;
+
+/**
+ * Implements hook_help().
+ */
+function nextguard_help($route_name, RouteMatchInterface $route_match) {
+  if ($route_name === 'help.page.nextguard') {
+    return '<p>' . t('Automatically syncs your installed modules and themes to <a href="https://nextguardhq.com" target="_blank">NextGuard</a> for CVE monitoring. Configure in <em>Administration → Configuration → System → NextGuard</em>. Connect via the Device Authorization Flow using your API key.') . '</p>';
+  }
+}
+
+/**
+ * Returns the effective signing/auth key: device token if present, else legacy api_key.
+ */
+function _nextguard_effective_key(): string {
+  $config = \Drupal::config('nextguard.settings');
+  $token  = $config->get('token') ?? '';
+  if (!empty($token)) return $token;
+  return $config->get('api_key') ?? '';
+}
+
+/**
+ * Implements hook_cron().
+ */
+function nextguard_cron() {
+  $auth_key   = _nextguard_effective_key();
+  $project_id = \Drupal::config('nextguard.settings')->get('project_id') ?? '';
+
+  if (empty($auth_key) || empty($project_id)) {
+    return;
+  }
+
+  $last_sync = \Drupal::state()->get('nextguard.last_sync', 0);
+  // Sync at most once per 12 hours via cron
+  if ((time() - $last_sync) < 43200) {
+    return;
+  }
+
+  _nextguard_do_sync($auth_key, $project_id);
+}
+
+/**
+ * Sends component inventory to NextGuard API.
+ */
+function _nextguard_do_sync(string $auth_key, string $project_id): void {
+  /** @var \Drupal\Core\Extension\ModuleExtensionList $module_list */
+  $module_list = \Drupal::service('extension.list.module');
+  /** @var \Drupal\Core\Extension\ThemeExtensionList $theme_list */
+  $theme_list  = \Drupal::service('extension.list.theme');
+
+  $components = [];
+
+  foreach ($module_list->getAllAvailableInfo() as $machine_name => $info) {
+    $active   = \Drupal::moduleHandler()->moduleExists($machine_name);
+    $components[] = [
+      'name'    => $info['name'] ?? $machine_name,
+      'slug'    => $machine_name,
+      'version' => $info['version'] ?? 'unknown',
+      'type'    => 'module',
+      'active'  => $active,
+    ];
+  }
+
+  foreach ($theme_list->getAllAvailableInfo() as $machine_name => $info) {
+    $components[] = [
+      'name'    => $info['name'] ?? $machine_name,
+      'slug'    => $machine_name,
+      'version' => $info['version'] ?? 'unknown',
+      'type'    => 'theme',
+      'active'  => \Drupal::service('theme_handler')->themeExists($machine_name),
+    ];
+  }
+
+  $drupal_version = \Drupal::VERSION;
+
+  $payload = json_encode([
+    'projectId'  => $project_id,
+    'cmsType'    => 'drupal',
+    'cmsVersion' => $drupal_version,
+    'phpVersion' => PHP_VERSION,
+    'siteUrl'    => \Drupal::request()->getSchemeAndHttpHost(),
+    'components' => $components,
+  ]);
+
+  // HMAC-SHA256 request signing — sign with device token (or legacy api_key)
+  $timestamp   = time();
+  $url_path    = '/api/v1/cms/sync';
+  $body_hash   = hash('sha256', $payload);
+  $sig_payload = "{$timestamp}\nPOST\n{$url_path}\n{$body_hash}";
+  $signature   = 'sha256=' . hash_hmac('sha256', $sig_payload, $auth_key);
+
+  $client = \Drupal::httpClient();
+  try {
+    $client->post('https://nextguardhq.com/api/v1/cms/sync', [
+      'headers' => [
+        'Content-Type'   => 'application/json',
+        'X-API-Key'      => $auth_key,
+        'X-NG-Timestamp' => (string) $timestamp,
+        'X-NG-Signature' => $signature,
+      ],
+      'body'    => $payload,
+      'timeout' => 10,
+    ]);
+    \Drupal::state()->set('nextguard.last_sync', time());
+  }
+  catch (\Exception $e) {
+    \Drupal::logger('nextguard')->error('NextGuard sync failed: @message', ['@message' => $e->getMessage()]);
+  }
+}
+
+// ── Device Authorization Flow — form callbacks ───────────────────────────────
+// These are called from the Drupal admin form (nextguard.admin.inc or Form API).
+// The admin form is expected to provide two AJAX actions:
+//   nextguard_request_code($api_key): calls POST /api/v1/auth/activate
+//   nextguard_poll_status($code):     calls GET  /api/v1/auth/activate/status?code=XXX
+
+/**
+ * Requests an activation code from NextGuard.
+ * Stores the code in Drupal state for later polling.
+ *
+ * @param string $api_key
+ * @return array{ code: string, expiresIn: int }|null
+ */
+function nextguard_request_activation_code(string $api_key): ?array {
+  $client = \Drupal::httpClient();
+  try {
+    $response = $client->post('https://nextguardhq.com/api/v1/auth/activate', [
+      'headers' => [
+        'Content-Type' => 'application/json',
+        'X-API-Key'    => $api_key,
+      ],
+      'body'    => '{}',
+      'timeout' => 15,
+    ]);
+    $data = json_decode((string) $response->getBody(), true);
+    $code = $data['code'] ?? '';
+    if (empty($code)) return null;
+
+    // Persist API key and pending code
+    \Drupal::configFactory()->getEditable('nextguard.settings')
+      ->set('api_key', $api_key)
+      ->save();
+    \Drupal::state()->set('nextguard.activation_code', $code);
+    \Drupal::state()->set('nextguard.activation_expires', time() + ($data['expiresIn'] ?? 900));
+
+    return ['code' => $code, 'expiresIn' => $data['expiresIn'] ?? 900];
+  }
+  catch (\Exception $e) {
+    \Drupal::logger('nextguard')->error('NextGuard activation request failed: @message', ['@message' => $e->getMessage()]);
+    return null;
+  }
+}
+
+/**
+ * Polls the activation status for a pending code.
+ * On success, saves token + project_id to Drupal config.
+ *
+ * @return array{ status: string, projectName?: string, projectId?: string }
+ */
+function nextguard_poll_activation_status(): array {
+  $code    = \Drupal::state()->get('nextguard.activation_code', '');
+  $expires = \Drupal::state()->get('nextguard.activation_expires', 0);
+
+  if (empty($code) || time() > $expires) {
+    return ['status' => 'expired'];
+  }
+
+  $client = \Drupal::httpClient();
+  try {
+    $response = $client->get('https://nextguardhq.com/api/v1/auth/activate', [
+      'query'   => ['code' => $code],
+      'timeout' => 10,
+    ]);
+    $data   = json_decode((string) $response->getBody(), true);
+    $status = $data['status'] ?? 'unknown';
+
+    if ($status === 'authorized') {
+      $token        = $data['token']       ?? '';
+      $project_id   = $data['projectId']   ?? '';
+      $project_name = $data['projectName'] ?? '';
+
+      \Drupal::configFactory()->getEditable('nextguard.settings')
+        ->set('token',        $token)
+        ->set('project_id',   $project_id)
+        ->set('project_name', $project_name)
+        ->save();
+
+      // Clear pending state
+      \Drupal::state()->delete('nextguard.activation_code');
+      \Drupal::state()->delete('nextguard.activation_expires');
+
+      return ['status' => 'authorized', 'projectName' => $project_name, 'projectId' => $project_id];
+    }
+
+    return ['status' => $status];
+  }
+  catch (\Exception $e) {
+    \Drupal::logger('nextguard')->error('NextGuard status poll failed: @message', ['@message' => $e->getMessage()]);
+    return ['status' => 'error'];
+  }
+}
+
+/**
+ * Implements hook_form_alter() — injects Device Auth UI into the NextGuard settings form.
+ *
+ * This assumes a settings form with id 'nextguard_settings_form' built via the Form API.
+ * If your module uses a different form id, adjust accordingly.
+ */
+function nextguard_form_nextguard_settings_form_alter(&$form, $form_state, $form_id) {
+  $config       = \Drupal::config('nextguard.settings');
+  $token        = $config->get('token') ?? '';
+  $project_id   = $config->get('project_id') ?? '';
+  $project_name = $config->get('project_name') ?? '';
+  $api_key      = $config->get('api_key') ?? '';
+  $is_connected = !empty($token) && !empty($project_id);
+
+  // Legacy reconnect notice
+  $show_reconnect = (!empty($api_key) && !empty($project_id) && empty($token));
+
+  if ($show_reconnect) {
+    \Drupal::messenger()->addWarning(t('NextGuard: Your site uses a legacy API key configuration. Please reconnect below using the Device Authorization Flow.'));
+  }
+
+  if ($is_connected) {
+    $form['nextguard_status'] = [
+      '#type'   => 'markup',
+      '#markup' => '<div class="messages messages--status">' .
+        t('Connected. Project: <strong>@name</strong> (@id)', ['@name' => $project_name ?: $project_id, '@id' => $project_id]) .
+        '</div>',
+    ];
+  }
+
+  // Remove manual project_id field — it's auto-filled after device auth
+  unset($form['project_id']);
+
+  $form['device_auth'] = [
+    '#type'        => 'details',
+    '#title'       => $is_connected ? t('Connect a different project') : t('Connect to NextGuard'),
+    '#open'        => !$is_connected,
+  ];
+
+  $form['device_auth']['api_key'] = [
+    '#type'          => 'password',
+    '#title'         => t('API Key'),
+    '#default_value' => '',
+    '#placeholder'   => 'vs_pk_...',
+    '#description'   => t('Find this in <a href="https://nextguardhq.com/account" target="_blank">Account → API Keys</a>. Requires Starter plan or higher.'),
+  ];
+
+  $form['device_auth']['request_code'] = [
+    '#type'  => 'submit',
+    '#value' => t('Request activation code'),
+    '#submit' => ['nextguard_form_request_code_submit'],
+    '#limit_validation_errors' => [],
+  ];
+
+  // If a code is pending, show it
+  $pending_code    = \Drupal::state()->get('nextguard.activation_code', '');
+  $pending_expires = \Drupal::state()->get('nextguard.activation_expires', 0);
+  if (!empty($pending_code) && time() < $pending_expires) {
+    $mins_left = ceil(($pending_expires - time()) / 60);
+    $form['device_auth']['code_display'] = [
+      '#type'   => 'markup',
+      '#markup' => '<div class="messages messages--warning">' .
+        t('Go to <a href="https://nextguardhq.com/account" target="_blank">nextguardhq.com/account → Connected Devices</a> and enter: <strong style="font-size:1.4em;letter-spacing:3px">@code</strong> (expires in @min min)', [
+          '@code' => $pending_code,
+          '@min'  => $mins_left,
+        ]) .
+        '</div>',
+    ];
+
+    $form['device_auth']['poll_status'] = [
+      '#type'  => 'submit',
+      '#value' => t("I've authorized it — verify"),
+      '#submit' => ['nextguard_form_poll_status_submit'],
+      '#limit_validation_errors' => [],
+    ];
+  }
+}
+
+/**
+ * Form submit: request activation code.
+ */
+function nextguard_form_request_code_submit($form, &$form_state) {
+  $api_key = trim($form_state->getValue(['device_auth', 'api_key']) ?? '');
+  if (empty($api_key)) {
+    \Drupal::messenger()->addError(t('Please enter your API key.'));
+    return;
+  }
+  $result = nextguard_request_activation_code($api_key);
+  if ($result) {
+    $mins = ceil($result['expiresIn'] / 60);
+    \Drupal::messenger()->addStatus(t('Activation code sent. Go to nextguardhq.com/account → Connected Devices and enter: <strong>@code</strong> (expires in @min min)', [
+      '@code' => $result['code'],
+      '@min'  => $mins,
+    ]));
+  } else {
+    \Drupal::messenger()->addError(t('Failed to get activation code. Check your API key and try again.'));
+  }
+  $form_state->setRebuild();
+}
+
+/**
+ * Form submit: poll activation status.
+ */
+function nextguard_form_poll_status_submit($form, &$form_state) {
+  $result = nextguard_poll_activation_status();
+  $status = $result['status'];
+  if ($status === 'authorized') {
+    \Drupal::messenger()->addStatus(t('Connected! Project: <strong>@name</strong>', ['@name' => $result['projectName'] ?? $result['projectId']]));
+  } elseif ($status === 'pending') {
+    \Drupal::messenger()->addWarning(t('Not yet authorized. Please enter the code in the NextGuard dashboard, then click the button again.'));
+  } elseif ($status === 'expired') {
+    \Drupal::messenger()->addError(t('Activation code expired. Request a new code.'));
+  } else {
+    \Drupal::messenger()->addError(t('Authorization failed (status: @s). Try again.', ['@s' => $status]));
+  }
+  $form_state->setRebuild();
+}

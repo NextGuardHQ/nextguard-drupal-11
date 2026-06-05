@@ -1,0 +1,9 @@
+services:
+  nextguard.commands:
+    class: Drupal\nextguard\Commands\NextGuardCommands
+    arguments:
+      - '@config.factory'
+      - '@state'
+      - '@http_client'
+    tags:
+      - { name: drush.command }
