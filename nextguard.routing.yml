@@ -1,0 +1,7 @@
+nextguard.settings:
+  path: '/admin/config/system/nextguard'
+  defaults:
+    _form: '\Drupal\nextguard\Form\SettingsForm'
+    _title: 'NextGuard Security Scanner'
+  requirements:
+    _permission: 'administer site configuration'

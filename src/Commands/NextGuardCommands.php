@@ -66,7 +66,7 @@ class NextGuardCommands extends DrushCommands {
     $this->io()->writeln('Requesting activation code...');
 
     try {
-      $r    = $this->httpClient->post('https://nextguardhq.com/api/v1/auth/activate', [
+      $r    = $this->httpClient->post(_nextguard_api_base() . '/api/v1/auth/activate', [
         'headers' => ['Content-Type' => 'application/json', 'X-API-Key' => $apiKey],
         'body'    => '{}',
         'timeout' => 15,
@@ -99,7 +99,7 @@ class NextGuardCommands extends DrushCommands {
       echo "\r  " . $sp[$i % 4] . ' Waiting for authorization...  '; flush();
 
       try {
-        $r2   = $this->httpClient->get('https://nextguardhq.com/api/v1/auth/activate', [
+        $r2   = $this->httpClient->get(_nextguard_api_base() . '/api/v1/auth/activate', [
           'query' => ['code' => $code], 'timeout' => 10,
         ]);
         $d2   = json_decode((string) $r2->getBody(), true);

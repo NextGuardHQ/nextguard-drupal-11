@@ -1,0 +1,6 @@
+nextguard.settings:
+  title: 'NextGuard'
+  description: 'Connect this site to NextGuard and scan installed modules/themes for known CVEs.'
+  parent: system.admin_config_system
+  route_name: nextguard.settings
+  weight: 10

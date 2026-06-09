@@ -1,0 +1,39 @@
+<?php
+
+/**
+ * @file
+ * Install/uninstall hooks for NextGuard.
+ */
+
+/**
+ * Implements hook_uninstall().
+ *
+ * Removes every credential, cached preview and scan state the module created,
+ * so nothing is left behind (mirrors the WordPress plugin's uninstall.php).
+ */
+function nextguard_uninstall() {
+  // Settings are removed automatically with the config object, but delete it
+  // explicitly in case it lingers.
+  \Drupal::configFactory()->getEditable('nextguard.settings')->delete();
+
+  $state = \Drupal::state();
+  foreach ([
+    'nextguard.last_sync',
+    'nextguard.last_scan',
+    'nextguard.activation_code',
+    'nextguard.activation_expires',
+    'nextguard.last_preview',
+    'nextguard.register_url',
+    'nextguard.syncs_remaining',
+    'nextguard.max_syncs',
+    'nextguard.plan_links',
+  ] as $key) {
+    $state->delete($key);
+  }
+
+  // Cached plan catalogs (keyed by base+language hash).
+  \Drupal::database()->delete('key_value')
+    ->condition('collection', 'state')
+    ->condition('name', 'nextguard.plans.%', 'LIKE')
+    ->execute();
+}
