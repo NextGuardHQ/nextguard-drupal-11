@@ -167,4 +167,51 @@ class NextGuardCommands extends DrushCommands {
     $this->io()->success('Disconnected. All credentials cleared.');
   }
 
+  /**
+   * Corre la auditoría interna y la imprime, SIN mandar nada.
+   *
+   * Existe para que el administrador pueda ver exactamente qué se enviaría
+   * antes de conectar el sitio. Pedirle confianza a ciegas sobre un módulo que
+   * lee permisos y cuentas sería mucho pedir.
+   */
+  #[CLI\Command(name: 'nextguard:audit', aliases: ['ng-audit'])]
+  #[CLI\Usage(name: 'drush nextguard:audit', description: 'Run the internal security audit locally and print it (nothing is sent)')]
+  #[CLI\Option(name: 'json', description: 'Print the raw payload that would be sent')]
+  public function audit(array $options = ['json' => FALSE]): void {
+    $result = (new \Drupal\nextguard\Audit\SecurityAudit())->run();
+
+    if (!empty($options['json'])) {
+      $this->io()->writeln(json_encode($result, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+      return;
+    }
+
+    $meta = $result['meta'];
+    $c = $meta['counts'];
+    $this->io()->title('NextGuard — auditoría interna');
+    $this->io()->writeln(sprintf(
+      'Críticos %d · Altos %d · Medios %d · Bajos %d · Informativos %d   (%d ms)',
+      $c['critical'], $c['high'], $c['medium'], $c['low'], $c['info'], $meta['durationMs'],
+    ));
+
+    if (!empty($meta['failed'])) {
+      // Se dice qué faltó. Un informe con un chequeo caído que se presenta
+      // completo miente por omisión.
+      $this->io()->warning('Chequeos que no pudieron correr: ' . implode(', ', $meta['failed']));
+    }
+    if (!empty($meta['truncated'])) {
+      $this->io()->warning('Se recortó la lista: hay más hallazgos de los que entran en un envío.');
+    }
+
+    $rows = [];
+    foreach ($result['findings'] as $f) {
+      $rows[] = [$f['severity'], $f['id'], $f['title']];
+    }
+    if (empty($rows)) {
+      $this->io()->success('Sin hallazgos.');
+      return;
+    }
+    $this->io()->table(['Severidad', 'Chequeo', 'Hallazgo'], $rows);
+    $this->io()->writeln('Detalle completo: drush nextguard:audit --json');
+  }
+
 }

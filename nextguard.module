@@ -6,6 +6,7 @@
  */
 
 use Drupal\Core\Routing\RouteMatchInterface;
+use Drupal\nextguard\Audit\SecurityAudit;
 
 /**
  * Implements hook_help().
@@ -89,14 +90,24 @@ function _nextguard_do_sync(string $auth_key, string $project_id): ?array {
   $is_anon    = str_starts_with($auth_key, 'vs_pk_anon_');
   $components = _nextguard_collect_components();
 
-  $payload = json_encode([
+  $body = [
     'projectId'  => $project_id,
     'cmsType'    => 'drupal',
     'cmsVersion' => \Drupal::VERSION,
     'phpVersion' => PHP_VERSION,
     'siteUrl'    => \Drupal::request()->getSchemeAndHttpHost(),
     'components' => $components,
-  ]);
+  ];
+
+  // La auditoría interna es ADITIVA: si falla, si está apagada o si el servidor
+  // es viejo y no la entiende, el inventario de componentes viaja igual. Eso es
+  // lo que ya funciona y no puede depender de lo nuevo.
+  $audit = _nextguard_collect_audit();
+  if ($audit !== NULL) {
+    $body['audit'] = $audit;
+  }
+
+  $payload = json_encode($body);
 
   // HMAC-SHA256 request signing — sign with device token (or legacy api_key).
   // Anonymous keys are not signature-checked server-side, but signing is harmless.
@@ -137,6 +148,40 @@ function _nextguard_do_sync(string $auth_key, string $project_id): ?array {
   }
   catch (\Exception $e) {
     \Drupal::logger('nextguard')->error('NextGuard sync failed: @message', ['@message' => $e->getMessage()]);
+    return NULL;
+  }
+}
+
+/**
+ * Corre la auditoría interna, si está habilitada.
+ *
+ * Devuelve NULL —y el sync sigue igual— cuando el administrador la apagó o
+ * cuando algo sale mal. Nunca lanza: este módulo corre dentro del cron del
+ * cliente, y colgar su cron sería un incidente en su sitio por culpa nuestra.
+ *
+ * Se puede apagar del todo desde settings.php:
+ *   $settings['nextguard_audit'] = FALSE;
+ * o desde la configuración del módulo (`nextguard.settings:audit_enabled`).
+ *
+ * @return array<string, mixed>|null
+ */
+function _nextguard_collect_audit(): ?array {
+  // Por defecto ACTIVA: es la razón de instalar el módulo. Un inventario de
+  // versiones ya lo tiene el escaneo externo a medias; lo que sólo se ve desde
+  // adentro son los permisos y las cuentas.
+  if (\Drupal\Core\Site\Settings::get('nextguard_audit', TRUE) === FALSE) {
+    return NULL;
+  }
+  $enabled = \Drupal::config('nextguard.settings')->get('audit_enabled');
+  if ($enabled === FALSE) {
+    return NULL;
+  }
+
+  try {
+    return (new SecurityAudit())->run();
+  }
+  catch (\Throwable $e) {
+    \Drupal::logger('nextguard')->warning('Auditoría interna omitida: @m', ['@m' => $e->getMessage()]);
     return NULL;
   }
 }

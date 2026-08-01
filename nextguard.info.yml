@@ -1,7 +1,7 @@
 name: 'NextGuard Security Scanner'
 type: module
-description: 'Syncs installed Drupal modules and themes to NextGuard for continuous CVE monitoring.'
+description: 'Syncs installed modules and themes to NextGuard for CVE monitoring, and runs an internal security audit (permissions, account hygiene, configuration hardening) that an external scan cannot see.'
 package: Security
 core_version_requirement: ^11
-version: '1.1.1'
+version: 1.3.0
 configure: nextguard.settings

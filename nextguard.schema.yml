@@ -14,3 +14,6 @@ nextguard.settings:
     project_name:
       type: string
       label: 'Project Name (set automatically after Device Auth Flow)'
+    audit_enabled:
+      type: boolean
+      label: 'Enviar la auditoría interna (permisos, cuentas, configuración). Sin nombres de usuario ni correos.'
